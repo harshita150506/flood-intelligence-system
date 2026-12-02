@@ -1,0 +1,21 @@
+# Python environments & caches
+backend/venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# IDE & OS artifacts
+.DS_Store
+**/.DS_Store
+.vscode/
+.idea/
+*.log
+.env
+.env.*
+
+# Large raw & intermediate datasets (keep polavaram_final_ml_dataset.csv & flood_scenarios.csv for out-of-the-box run)
+data/raw/*.csv
+data/processed/godavari_water_levels_cleaned.csv

@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Flood-Sense AI — Godavari Flood Intelligence Platform</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">FS</div>
+        <div>
+          <div class="brand-title-row">
+            <h1>Flood-Sense AI</h1>
+            <span class="version-pill">v2.1</span>
+          </div>
+          <p class="brand-subtitle">Godavari Basin Telemetry &bull; Polavaram Real-Time Forecast Engine</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <div class="status-pill" id="health-pill">
+          <span class="status-dot" id="health-dot"></span>
+          <span id="health-text">CONNECTING...</span>
+        </div>
+        <div class="latency-pill" id="latency-pill">Inference: &mdash; ms</div>
+        <a class="docs-link" href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI Docs &nearr;</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- STATION TELEMETRY & KPI STRIP -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Station Forecast &amp; Risk Telemetry</h2>
+          <p class="panel-subtitle">
+            Station: <strong>Polavaram (Godavari Basin)</strong> &bull;
+            Reference Window: <span class="mono" id="ref-timestamp">&mdash;</span> &bull;
+            Mode: <span class="mode-tag" id="prediction-mode">LATEST TELEMETRY</span>
+          </p>
+        </div>
+        <div class="station-controls">
+          <div class="select-wrap">
+            <label for="basin-select">Basin</label>
+            <select id="basin-select">
+              <option value="godavari">Godavari Basin (Active Pilot)</option>
+              <option disabled>Krishna Basin &mdash; Planned</option>
+              <option disabled>Brahmaputra Basin &mdash; Planned</option>
+            </select>
+          </div>
+          <div class="select-wrap">
+            <label for="station-select">Station</label>
+            <select id="station-select">
+              <option value="polavaram">Polavaram CWC-006</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <div class="kpi-label">CURRENT WATER LEVEL</div>
+          <div class="kpi-value" id="current-level">&mdash; <span>m</span></div>
+          <div class="kpi-foot" id="current-meta">Observed station reading</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">1-HOUR AI FORECAST</div>
+          <div class="kpi-value" id="prediction-1h">&mdash; <span>m</span></div>
+          <div class="kpi-foot">
+            <span class="delta-badge" id="delta-1h">&mdash;</span>
+            <span>projected change</span>
+          </div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">3-HOUR AI FORECAST</div>
+          <div class="kpi-value" id="prediction-3h">&mdash; <span>m</span></div>
+          <div class="kpi-foot">
+            <span class="delta-badge" id="delta-3h">&mdash;</span>
+            <span id="trend-label">STABLE</span>
+          </div>
+        </article>
+
+        <article class="kpi-card risk-card" id="risk-card">
+          <div class="kpi-label">FLOOD RISK CLASSIFICATION</div>
+          <div class="risk-badge normal" id="risk-level">NORMAL</div>
+          <div class="kpi-foot" id="alert-status">NO IMMEDIATE FLOOD THREAT</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TELEMETRY CHART + SIMULATOR -->
+    <div class="two-col-layout">
+      <section class="panel chart-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Hydrological Trajectory &amp; Forecast</h2>
+            <p class="panel-subtitle">Observed 12-hour station telemetry vs 1h/3h Random Forest forecasts and flood thresholds.</p>
+          </div>
+          <div class="legend-strip">
+            <span class="legend-chip"><i class="swatch observed"></i>Observed</span>
+            <span class="legend-chip"><i class="swatch forecast"></i>AI Forecast</span>
+            <span class="legend-chip"><i class="swatch warning"></i>High (22m)</span>
+            <span class="legend-chip"><i class="swatch critical"></i>Critical (25m)</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="waterLevelChart"></canvas>
+        </div>
+      </section>
+
+      <section class="panel simulator-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Scenario &amp; Telemetry Simulator</h2>
+            <p class="panel-subtitle">Test synthetic hydrological conditions or replay verified CWC historical events.</p>
+          </div>
+        </div>
+
+        <form id="predict-form" class="sim-form">
+          <div class="field">
+            <label for="water-level-input">Current Water Level (meters)</label>
+            <input type="number" id="water-level-input" value="14.679" step="0.01" min="0" max="60" required>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="trend-rate-select">Pre-existing Hydrological Trend</label>
+              <select id="trend-rate-select">
+                <option value="0.0">Steady Flow (0.00 m/hr)</option>
+                <option value="0.15">Rising Inflow (+0.15 m/hr)</option>
+                <option value="0.40">Monsoon Surge (+0.40 m/hr)</option>
+                <option value="-0.15">Receding (-0.15 m/hr)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="monsoon-select">Season Context</label>
+              <select id="monsoon-select">
+                <option value="auto">Auto-Infer</option>
+                <option value="true">Monsoon (Jun&ndash;Sep)</option>
+                <option value="false">Dry / Post-Monsoon</option>
+              </select>
+            </div>
+          </div>
+
+          <button type="submit" id="predict-button" class="primary-btn">
+            Run 29-Feature AI Forecast
+          </button>
+          <p class="error-msg" id="sim-error" hidden></p>
+        </form>
+
+        <div class="divider"><span>Historical CWC Event Replay</span></div>
+
+        <div class="scenario-grid" id="scenario-grid">
+          <div class="skeleton-text">Loading verified historical scenarios...</div>
+        </div>
+      </section>
+    </div>
+
+    <!-- PREVENTIVE RESPONSE + EXPLAINABILITY -->
+    <div class="two-col-layout equal">
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Preventive Response Engine</h2>
+            <p class="panel-subtitle">Priority: <strong id="response-priority">ROUTINE MONITORING</strong></p>
+          </div>
+        </div>
+        <div class="summary-callout" id="ai-summary">
+          Awaiting initial telemetry analysis...
+        </div>
+        <ul class="action-list" id="recommendations"></ul>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Feature Explainability (Top Model Drivers)</h2>
+            <p class="panel-subtitle">29 engineered lag, rate-of-change, and rolling window features evaluated per request.</p>
+          </div>
+        </div>
+        <div class="drivers-list" id="drivers-list"></div>
+      </section>
+    </div>
+
+    <!-- MODEL BENCHMARKS + AUDIT LOG -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Chronological Backtest Performance</h2>
+          <p class="panel-subtitle" id="metrics-subtitle">Loading evaluation metrics from held-out chronological test split...</p>
+        </div>
+      </div>
+      <div class="metrics-grid" id="metrics-grid"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Inference Audit Log</h2>
+          <p class="panel-subtitle">Real-time record of prediction executions, risk classifications, and server-side inference latency.</p>
+        </div>
+        <button type="button" class="ghost-btn" id="refresh-audit-btn">Refresh Log</button>
+      </div>
+      <div class="table-wrap">
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Mode / Scenario</th>
+              <th>Current</th>
+              <th>1h Forecast</th>
+              <th>3h Forecast</th>
+              <th>Trend</th>
+              <th>Risk</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr><td colspan="8" class="empty-cell">Run a simulation or replay a scenario to populate the inference audit log.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Godavari Flood Intelligence System &bull; FastAPI + Scikit-Learn Random Forest (29 Time-Series Features) &bull; Polavaram CWC Pilot</p>
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
