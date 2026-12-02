@@ -11,7 +11,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
-from app.schemas import FloodPredictRequest, FloodPredictResponse, ModelMetricsResponse
+from app.schemas import (
+    FloodPredictRequest,
+    FloodPredictResponse,
+    ModelMetricsResponse,
+    TelemetryIngestRequest,
+    TelemetryIngestResponse,
+)
 from app.services.prediction_service import service
 
 
@@ -26,7 +32,7 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         description=(
             "AI-Enabled Integrated Flood Intelligence and Preventive Response Platform "
-            "for the Godavari Basin (Polavaram Telemetry Station)."
+            "for the Godavari Basin (Polavaram Telemetry Station) with SQL persistence."
         ),
         version=settings.app_version,
         lifespan=lifespan,
@@ -68,10 +74,25 @@ def create_app() -> FastAPI:
     def health() -> Dict[str, Any]:
         return service.health_status()
 
+    @app.get("/api/stations")
+    def list_stations():
+        return {"stations": service.list_stations()}
+
     @app.get("/api/telemetry/latest", response_model=FloodPredictResponse)
     def latest_telemetry():
         try:
             return service.get_latest_telemetry()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/telemetry/ingest", response_model=TelemetryIngestResponse, status_code=201)
+    def ingest_telemetry(payload: TelemetryIngestRequest):
+        try:
+            return service.ingest_telemetry(payload)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -90,6 +111,17 @@ def create_app() -> FastAPI:
     def audit_log():
         return {"entries": service.get_audit_log()}
 
+    @app.get("/api/alerts")
+    def list_alerts():
+        return {"alerts": service.list_alerts()}
+
+    @app.patch("/api/alerts/{alert_id}/acknowledge")
+    def acknowledge_alert(alert_id: int):
+        updated = service.acknowledge_alert(alert_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
+        return {"alert": updated}
+
     @app.post("/api/predict", response_model=FloodPredictResponse)
     @app.post("/predict", response_model=FloodPredictResponse)
     def predict(payload: FloodPredictRequest):
@@ -102,7 +134,6 @@ def create_app() -> FastAPI:
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    # Serve the dashboard directly so a single uvicorn process runs the full stack.
     if settings.frontend_dir.exists():
         @app.get("/", include_in_schema=False)
         def serve_index():

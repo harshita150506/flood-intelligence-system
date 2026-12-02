@@ -53,6 +53,24 @@ class FloodPredictRequest(BaseModel):
         return values
 
 
+class TelemetryIngestRequest(BaseModel):
+    """Payload to ingest a new hourly station reading into SQL storage and run forecast."""
+
+    station_id: str = Field(default="polavaram", min_length=1, max_length=64)
+    water_level: float = Field(ge=0.0, le=60.0, description="Observed telemetry reading in meters.")
+    recorded_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-like timestamp 'YYYY-MM-DD HH:MM:SS'. Defaults to +1 hour after latest DB reading.",
+    )
+
+    @field_validator("water_level")
+    @classmethod
+    def validate_finite_ingest_level(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("water_level must be a finite number.")
+        return value
+
+
 class HistoryPoint(BaseModel):
     label: str
     timestamp: Optional[str] = None
@@ -86,6 +104,15 @@ class FloodPredictResponse(BaseModel):
     top_drivers: List[FeatureDriver]
     thresholds: Dict[str, float]
     inference_ms: float
+
+
+class TelemetryIngestResponse(BaseModel):
+    ingested: bool
+    duplicate: bool
+    station_id: str
+    recorded_at: str
+    total_station_readings: int
+    forecast: FloodPredictResponse
 
 
 class ScenarioSummary(BaseModel):

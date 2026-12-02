@@ -29,11 +29,17 @@ const el = {
   trendRateSelect: document.getElementById("trend-rate-select"),
   monsoonSelect: document.getElementById("monsoon-select"),
   predictButton: document.getElementById("predict-button"),
+  ingestButton: document.getElementById("ingest-button"),
+  simInfo: document.getElementById("sim-info"),
   simError: document.getElementById("sim-error"),
   scenarioGrid: document.getElementById("scenario-grid"),
   metricsSubtitle: document.getElementById("metrics-subtitle"),
   metricsGrid: document.getElementById("metrics-grid"),
   auditTbody: document.getElementById("audit-tbody"),
+  alertsTbody: document.getElementById("alerts-tbody"),
+  alertCount: document.getElementById("alert-count"),
+  tabAudit: document.getElementById("tab-audit"),
+  tabAlerts: document.getElementById("tab-alerts"),
   refreshAuditBtn: document.getElementById("refresh-audit-btn"),
 };
 
@@ -250,40 +256,91 @@ function renderPrediction(data) {
   );
 }
 
-async function refreshAuditLog() {
+async function refreshHealth() {
+  const health = await apiFetch("/health");
+  el.healthDot.classList.toggle("offline", health.status !== "healthy");
+  const dialect = (health.database_dialect || "sql").toUpperCase();
+  el.healthText.textContent =
+    `${health.status.toUpperCase()} • ${dialect} • ${health.dataset_records.toLocaleString()} ROWS`;
+  return health;
+}
+
+async function refreshPersistenceTables() {
   try {
-    const data = await apiFetch("/api/audit-log");
-    const entries = data.entries || [];
+    const [auditData, alertsData] = await Promise.all([
+      apiFetch("/api/audit-log"),
+      apiFetch("/api/alerts"),
+    ]);
+
+    const entries = auditData.entries || [];
     if (entries.length === 0) {
       el.auditTbody.innerHTML =
-        '<tr><td colspan="8" class="empty-cell">Run a simulation or replay a scenario to populate the inference audit log.</td></tr>';
-      return;
+        '<tr><td colspan="8" class="empty-cell">Run a simulation or ingest a reading to populate the SQL audit log.</td></tr>';
+    } else {
+      el.auditTbody.innerHTML = entries
+        .map(
+          (e) => `
+        <tr>
+          <td class="mono">${e.id}</td>
+          <td>${e.scenario_id ? `Scenario (${e.scenario_id})` : e.mode}</td>
+          <td class="mono">${Number(e.current_water_level).toFixed(3)} m</td>
+          <td class="mono">${Number(e.predicted_water_level_1h).toFixed(3)} m</td>
+          <td class="mono">${Number(e.predicted_water_level_3h).toFixed(3)} m</td>
+          <td>${e.water_level_trend}</td>
+          <td><span class="risk-badge ${e.flood_risk_level.toLowerCase()}" style="font-size:11px;padding:2px 8px">${e.flood_risk_level}</span></td>
+          <td class="mono">${Number(e.inference_ms).toFixed(2)} ms</td>
+        </tr>
+      `
+        )
+        .join("");
     }
 
-    el.auditTbody.innerHTML = entries
-      .map(
-        (e) => `
-      <tr>
-        <td class="mono">${e.id}</td>
-        <td>${e.scenario_id ? `Scenario (${e.scenario_id})` : e.mode}</td>
-        <td class="mono">${Number(e.current_water_level).toFixed(3)} m</td>
-        <td class="mono">${Number(e.predicted_water_level_1h).toFixed(3)} m</td>
-        <td class="mono">${Number(e.predicted_water_level_3h).toFixed(3)} m</td>
-        <td>${e.water_level_trend}</td>
-        <td><span class="risk-badge ${e.flood_risk_level.toLowerCase()}" style="font-size:11px;padding:2px 8px">${e.flood_risk_level}</span></td>
-        <td class="mono">${Number(e.inference_ms).toFixed(2)} ms</td>
-      </tr>
-    `
-      )
-      .join("");
+    const alerts = alertsData.alerts || [];
+    const unackCount = alerts.filter((a) => !a.acknowledged).length;
+    el.alertCount.textContent = String(unackCount);
+
+    if (alerts.length === 0) {
+      el.alertsTbody.innerHTML =
+        '<tr><td colspan="7" class="empty-cell">No HIGH or CRITICAL flood alerts triggered yet.</td></tr>';
+    } else {
+      el.alertsTbody.innerHTML = alerts
+        .map(
+          (a) => `
+        <tr>
+          <td class="mono">#${a.id}</td>
+          <td class="mono">${a.prediction_id}</td>
+          <td><span class="risk-badge ${a.risk_level.toLowerCase()}" style="font-size:11px;padding:2px 8px">${a.risk_level}</span></td>
+          <td>${a.alert_status}</td>
+          <td class="mono">${Number(a.peak_projected_level).toFixed(3)} m</td>
+          <td>${a.acknowledged ? "Acknowledged" : "ACTIVE"}</td>
+          <td>
+            ${
+              a.acknowledged
+                ? '<span class="mono" style="color:#64748b">Closed</span>'
+                : `<button type="button" class="ack-btn" data-alert-id="${a.id}">Acknowledge</button>`
+            }
+          </td>
+        </tr>
+      `
+        )
+        .join("");
+
+      el.alertsTbody.querySelectorAll(".ack-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await apiFetch(`/api/alerts/${btn.dataset.alertId}/acknowledge`, { method: "PATCH" });
+          await refreshPersistenceTables();
+        });
+      });
+    }
   } catch (err) {
-    console.warn("Failed to load audit log:", err.message);
+    console.warn("Failed to load persistence tables:", err.message);
   }
 }
 
 async function runCustomPrediction(e) {
   e.preventDefault();
   el.simError.hidden = true;
+  el.simInfo.hidden = true;
 
   const waterLevel = parseFloat(el.waterLevelInput.value);
   if (Number.isNaN(waterLevel) || waterLevel < 0 || waterLevel > 60) {
@@ -304,7 +361,7 @@ async function runCustomPrediction(e) {
   highlightActiveScenario();
 
   el.predictButton.disabled = true;
-  el.predictButton.textContent = "Evaluating 29 Features...";
+  el.predictButton.textContent = "Evaluating...";
   try {
     const result = await apiFetch("/api/predict", {
       method: "POST",
@@ -312,13 +369,50 @@ async function runCustomPrediction(e) {
       body: JSON.stringify(payload),
     });
     renderPrediction(result);
-    await refreshAuditLog();
+    await refreshPersistenceTables();
   } catch (err) {
     el.simError.textContent = err.message;
     el.simError.hidden = false;
   } finally {
     el.predictButton.disabled = false;
-    el.predictButton.textContent = "Run 29-Feature AI Forecast";
+    el.predictButton.textContent = "Run What-If Forecast";
+  }
+}
+
+async function ingestToDatabase() {
+  el.simError.hidden = true;
+  el.simInfo.hidden = true;
+
+  const waterLevel = parseFloat(el.waterLevelInput.value);
+  if (Number.isNaN(waterLevel) || waterLevel < 0 || waterLevel > 60) {
+    el.simError.textContent = "Enter a valid water level between 0.0 and 60.0 meters.";
+    el.simError.hidden = false;
+    return;
+  }
+
+  activeScenarioId = null;
+  highlightActiveScenario();
+  el.ingestButton.disabled = true;
+  el.ingestButton.textContent = "Persisting to SQL...";
+
+  try {
+    const res = await apiFetch("/api/telemetry/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ station_id: "polavaram", water_level: waterLevel }),
+    });
+    el.simInfo.textContent =
+      `Persisted ${waterLevel.toFixed(3)} m at ${res.recorded_at} into SQL DB ` +
+      `(total station rows: ${res.total_station_readings.toLocaleString()}).`;
+    el.simInfo.hidden = false;
+    renderPrediction(res.forecast);
+    await Promise.all([refreshHealth(), refreshPersistenceTables()]);
+  } catch (err) {
+    el.simError.textContent = err.message;
+    el.simError.hidden = false;
+  } finally {
+    el.ingestButton.disabled = false;
+    el.ingestButton.textContent = "Ingest to SQL DB & Forecast";
   }
 }
 
@@ -330,6 +424,7 @@ function highlightActiveScenario() {
 
 async function runScenario(scenario) {
   el.simError.hidden = true;
+  el.simInfo.hidden = true;
   activeScenarioId = scenario.scenario_id;
   highlightActiveScenario();
   el.waterLevelInput.value = scenario.water_level.toFixed(3);
@@ -341,7 +436,7 @@ async function runScenario(scenario) {
       body: JSON.stringify({ scenario_id: scenario.scenario_id }),
     });
     renderPrediction(result);
-    await refreshAuditLog();
+    await refreshPersistenceTables();
   } catch (err) {
     el.simError.textContent = err.message;
     el.simError.hidden = false;
@@ -400,17 +495,28 @@ async function loadModelMetrics() {
   el.metricsGrid.innerHTML = renderCard(metrics.model_1h) + renderCard(metrics.model_3h);
 }
 
+function setupTabs() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const target = btn.dataset.tab;
+      el.tabAudit.hidden = target !== "audit";
+      el.tabAlerts.hidden = target !== "alerts";
+    });
+  });
+}
+
 async function bootstrap() {
+  setupTabs();
   try {
-    const health = await apiFetch("/health");
-    el.healthDot.classList.toggle("offline", health.status !== "healthy");
-    el.healthText.textContent = `${health.status.toUpperCase()} • ${health.dataset_records.toLocaleString()} RECORDS`;
+    await refreshHealth();
 
     const [latest] = await Promise.all([
       apiFetch("/api/telemetry/latest"),
       loadScenarios(),
       loadModelMetrics(),
-      refreshAuditLog(),
+      refreshPersistenceTables(),
     ]);
 
     el.waterLevelInput.value = latest.current_water_level.toFixed(3);
@@ -423,5 +529,6 @@ async function bootstrap() {
 }
 
 el.predictForm.addEventListener("submit", runCustomPrediction);
-el.refreshAuditBtn.addEventListener("click", refreshAuditLog);
+el.ingestButton.addEventListener("click", ingestToDatabase);
+el.refreshAuditBtn.addEventListener("click", refreshPersistenceTables);
 document.addEventListener("DOMContentLoaded", bootstrap);

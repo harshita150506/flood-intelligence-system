@@ -17,7 +17,7 @@
         <div>
           <div class="brand-title-row">
             <h1>Flood-Sense AI</h1>
-            <span class="version-pill">v2.1</span>
+            <span class="version-pill">v2.2</span>
           </div>
           <p class="brand-subtitle">Godavari Basin Telemetry &bull; Polavaram Real-Time Forecast Engine</p>
         </div>
@@ -121,7 +121,7 @@
         <div class="panel-header">
           <div>
             <h2>Scenario &amp; Telemetry Simulator</h2>
-            <p class="panel-subtitle">Test synthetic hydrological conditions or replay verified CWC historical events.</p>
+            <p class="panel-subtitle">Run synthetic what-if simulations, ingest live sensor rows into SQL, or replay CWC events.</p>
           </div>
         </div>
 
@@ -152,9 +152,15 @@
             </div>
           </div>
 
-          <button type="submit" id="predict-button" class="primary-btn">
-            Run 29-Feature AI Forecast
-          </button>
+          <div class="btn-row">
+            <button type="submit" id="predict-button" class="primary-btn">
+              Run What-If Forecast
+            </button>
+            <button type="button" id="ingest-button" class="secondary-btn">
+              Ingest to SQL DB &amp; Forecast
+            </button>
+          </div>
+          <p class="info-msg" id="sim-info" hidden></p>
           <p class="error-msg" id="sim-error" hidden></p>
         </form>
 
@@ -192,7 +198,7 @@
       </section>
     </div>
 
-    <!-- MODEL BENCHMARKS + AUDIT LOG -->
+    <!-- MODEL BENCHMARKS -->
     <section class="panel">
       <div class="panel-header">
         <div>
@@ -203,15 +209,23 @@
       <div class="metrics-grid" id="metrics-grid"></div>
     </section>
 
+    <!-- SQL PERSISTENCE: AUDIT LOG & ALERTS -->
     <section class="panel">
       <div class="panel-header">
         <div>
-          <h2>Inference Audit Log</h2>
-          <p class="panel-subtitle">Real-time record of prediction executions, risk classifications, and server-side inference latency.</p>
+          <h2>SQL Persistence: Inference Audit Log &amp; Flood Alerts</h2>
+          <p class="panel-subtitle">Persisted in relational storage across restarts (SQLite local / MySQL 8 compatible).</p>
         </div>
-        <button type="button" class="ghost-btn" id="refresh-audit-btn">Refresh Log</button>
+        <div class="tab-controls">
+          <button type="button" class="tab-btn active" data-tab="audit">Inference Audit Log</button>
+          <button type="button" class="tab-btn" data-tab="alerts">
+            Flood Alerts <span class="tab-count" id="alert-count">0</span>
+          </button>
+          <button type="button" class="ghost-btn" id="refresh-audit-btn">Refresh</button>
+        </div>
       </div>
-      <div class="table-wrap">
+
+      <div id="tab-audit" class="table-wrap">
         <table class="audit-table">
           <thead>
             <tr>
@@ -226,7 +240,26 @@
             </tr>
           </thead>
           <tbody id="audit-tbody">
-            <tr><td colspan="8" class="empty-cell">Run a simulation or replay a scenario to populate the inference audit log.</td></tr>
+            <tr><td colspan="8" class="empty-cell">Run a simulation or ingest a reading to populate the SQL audit log.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="tab-alerts" class="table-wrap" hidden>
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th>Alert #</th>
+              <th>Prediction ID</th>
+              <th>Risk Tier</th>
+              <th>Alert Status</th>
+              <th>Peak Projected</th>
+              <th>State</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-tbody">
+            <tr><td colspan="7" class="empty-cell">No HIGH or CRITICAL flood alerts triggered yet.</td></tr>
           </tbody>
         </table>
       </div>
@@ -234,7 +267,7 @@
   </main>
 
   <footer class="footer">
-    <p>Godavari Flood Intelligence System &bull; FastAPI + Scikit-Learn Random Forest (29 Time-Series Features) &bull; Polavaram CWC Pilot</p>
+    <p>Godavari Flood Intelligence System &bull; FastAPI + SQLite/MySQL + Scikit-Learn Random Forest &bull; Polavaram CWC Pilot</p>
   </footer>
 
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>

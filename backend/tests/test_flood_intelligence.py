@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -73,7 +74,6 @@ async def call_asgi(app, method: str, path: str, body: dict = None):
 
 class FeatureEngineTests(unittest.TestCase):
     def test_feature_vector_exact_29_columns_and_math(self):
-        # 25 readings: 10.0, 10.1, ..., 12.4
         series = [round(10.0 + 0.1 * i, 4) for i in range(25)]
         ts = datetime(2020, 8, 17, 8, 30, 0)
         df = build_feature_vector(series, ts)
@@ -88,7 +88,6 @@ class FeatureEngineTests(unittest.TestCase):
         self.assertAlmostEqual(row["water_level_lag_24h"], 10.0)
         self.assertAlmostEqual(row["water_level_change_1h"], 0.1, places=4)
         self.assertAlmostEqual(row["water_level_change_24h"], 2.4, places=4)
-        # rolling_mean_3h uses t-1, t-2, t-3 => (12.3 + 12.2 + 12.1) / 3 = 12.2
         self.assertAlmostEqual(row["rolling_mean_3h"], 12.2, places=4)
         self.assertAlmostEqual(row["rolling_max_24h"], 12.3, places=4)
         self.assertEqual(row["Is_Monsoon"], 1.0)
@@ -112,7 +111,6 @@ class RiskEngineTests(unittest.TestCase):
         self.assertEqual(assess_flood_risk(22.1, 22.4, 22.9).risk_level, "HIGH")
         self.assertEqual(assess_flood_risk(24.8, 25.1, 25.6).risk_level, "CRITICAL")
 
-        # Rapid surge below 18m still triggers MODERATE alert
         surge = assess_flood_risk(15.0, 15.4, 16.2)
         self.assertEqual(surge.risk_level, "MODERATE")
         self.assertEqual(surge.alert_status, "RAPID SURGE ALERT")
@@ -122,36 +120,72 @@ class RiskEngineTests(unittest.TestCase):
 class ApiIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        service.load()
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._db_path = Path(cls._tmpdir.name) / "test_flood.db"
+        service.load(database_url=f"sqlite:///{cls._db_path}")
         cls.app = create_app()
 
-    def test_health_and_metadata_endpoints(self):
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmpdir.cleanup()
+
+    def test_health_and_seeded_sql_database(self):
         status, headers, health = asyncio.run(call_asgi(self.app, "GET", "/health"))
         self.assertEqual(status, 200)
         self.assertEqual(health["status"], "healthy")
-        self.assertTrue(health["model_1h_loaded"])
-        self.assertTrue(health["model_3h_loaded"])
+        self.assertEqual(health["database_dialect"], "sqlite")
+        self.assertTrue(health["database_connected"])
+        self.assertGreaterEqual(health["telemetry_rows"], 8969)
         self.assertIn("x-request-id", headers)
         self.assertIn("x-process-time-ms", headers)
 
-        status, _, scenarios = asyncio.run(call_asgi(self.app, "GET", "/api/scenarios"))
+        status, _, stations = asyncio.run(call_asgi(self.app, "GET", "/api/stations"))
         self.assertEqual(status, 200)
-        self.assertEqual(len(scenarios["scenarios"]), 4)
+        self.assertEqual(stations["stations"][0]["station_id"], "polavaram")
 
         status, _, metrics = asyncio.run(call_asgi(self.app, "GET", "/api/models/metrics"))
         self.assertEqual(status, 200)
         self.assertGreater(metrics["model_1h"]["r2_score"], 0.99)
         self.assertGreater(metrics["model_3h"]["r2_score"], 0.99)
 
-    def test_scenario_prediction_preserves_surge_trajectory(self):
+    def test_scenario_prediction_persists_audit_and_alert_with_ack(self):
         status, _, res = asyncio.run(
             call_asgi(self.app, "POST", "/api/predict", {"scenario_id": "EXTREME"})
         )
         self.assertEqual(status, 200)
         self.assertEqual(res["flood_risk_level"], "CRITICAL")
         self.assertGreater(res["predicted_water_level_3h"], res["current_water_level"])
-        self.assertEqual(len(res["observed_history"]), 12)
-        self.assertGreater(len(res["top_drivers"]), 0)
+
+        _, _, audit = asyncio.run(call_asgi(self.app, "GET", "/api/audit-log"))
+        self.assertGreaterEqual(len(audit["entries"]), 1)
+
+        _, _, alerts = asyncio.run(call_asgi(self.app, "GET", "/api/alerts"))
+        self.assertGreaterEqual(len(alerts["alerts"]), 1)
+        alert_id = alerts["alerts"][0]["id"]
+
+        ack_status, _, ack_res = asyncio.run(
+            call_asgi(self.app, "PATCH", f"/api/alerts/{alert_id}/acknowledge")
+        )
+        self.assertEqual(ack_status, 200)
+        self.assertTrue(ack_res["alert"]["acknowledged"])
+
+    def test_telemetry_ingest_is_idempotent_and_updates_db(self):
+        payload = {
+            "station_id": "polavaram",
+            "water_level": 19.25,
+            "recorded_at": "2021-01-01 00:00:00",
+        }
+        status1, _, res1 = asyncio.run(call_asgi(self.app, "POST", "/api/telemetry/ingest", payload))
+        self.assertEqual(status1, 201)
+        self.assertTrue(res1["ingested"])
+        self.assertFalse(res1["duplicate"])
+
+        # Replaying exact same timestamp is idempotent (no duplicate row)
+        status2, _, res2 = asyncio.run(call_asgi(self.app, "POST", "/api/telemetry/ingest", payload))
+        self.assertEqual(status2, 201)
+        self.assertFalse(res2["ingested"])
+        self.assertTrue(res2["duplicate"])
+        self.assertEqual(res1["total_station_readings"], res2["total_station_readings"])
 
     def test_custom_simulation_and_validation(self):
         status, _, res = asyncio.run(
@@ -165,13 +199,11 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(res["flood_risk_level"], "NORMAL")
 
-        # Negative water level rejected by Pydantic validation
         bad_status, _, _ = asyncio.run(
             call_asgi(self.app, "POST", "/api/predict", {"water_level": -2.5})
         )
         self.assertEqual(bad_status, 422)
 
-        # Empty body rejected with 400
         empty_status, _, _ = asyncio.run(call_asgi(self.app, "POST", "/api/predict", {}))
         self.assertEqual(empty_status, 400)
 

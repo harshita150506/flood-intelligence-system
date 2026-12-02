@@ -1,9 +1,9 @@
-"""Model lifecycle, inference execution, evaluation metrics, and audit logging."""
+"""Model lifecycle, SQL-backed telemetry, inference execution, evaluation metrics, and alerting."""
 
-from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import os
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 
 import joblib
@@ -12,7 +12,8 @@ import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 from app.config import Settings, settings
-from app.schemas import FloodPredictRequest
+from app.db.database import DatabaseManager
+from app.schemas import FloodPredictRequest, TelemetryIngestRequest
 from app.services.feature_engine import (
     FEATURE_COLUMNS,
     FEATURE_LABELS,
@@ -52,21 +53,31 @@ _SCENARIO_META: Dict[str, Dict[str, str]] = {
 
 
 class FloodIntelligenceService:
-    """Loads trained models & telemetry datasets and serves predictions and analytics."""
+    """Loads trained models, manages SQL persistence, and serves predictions and analytics."""
 
-    def __init__(self, cfg: Settings = settings) -> None:
+    def __init__(self, cfg: Settings = settings, database_url: Optional[str] = None) -> None:
         self.cfg = cfg
+        self.db_url = database_url or os.getenv("DATABASE_URL", cfg.database_url)
+        self.db = DatabaseManager(self.db_url)
         self.model_1h: Any = None
         self.model_3h: Any = None
         self.dataset: Optional[pd.DataFrame] = None
         self.scenarios: Optional[pd.DataFrame] = None
         self.predictions_df: Optional[pd.DataFrame] = None
         self._metrics_cache: Optional[Dict[str, Any]] = None
-        self._audit_log: Deque[Dict[str, Any]] = deque(maxlen=50)
         self.started_at = time.monotonic()
 
-    def load(self) -> None:
-        """Load models and datasets into memory."""
+    def load(self, database_url: Optional[str] = None) -> None:
+        """Load models, CSV reference artifacts, and initialize/seed the SQL database."""
+        if database_url is not None:
+            self.db_url = database_url
+            self.db = DatabaseManager(database_url)
+        else:
+            env_url = os.getenv("DATABASE_URL")
+            if env_url and env_url != self.db_url:
+                self.db_url = env_url
+                self.db = DatabaseManager(env_url)
+
         if self.cfg.model_1h_path.exists():
             self.model_1h = joblib.load(self.cfg.model_1h_path)
         if self.cfg.model_3h_path.exists():
@@ -87,6 +98,24 @@ class FloodIntelligenceService:
             pred_df["timestamp"] = pd.to_datetime(pred_df["timestamp"])
             self.predictions_df = pred_df.sort_values("timestamp").reset_index(drop=True)
 
+        self.db.init_schema()
+        t = self.cfg.thresholds
+        self.db.ensure_station(
+            station_id=self.cfg.station_id,
+            station_name=self.cfg.station_name,
+            basin_name=self.cfg.basin_name,
+            low=t.low,
+            moderate=t.moderate,
+            high=t.high,
+            critical=t.critical,
+        )
+        if self.dataset is not None and len(self.dataset) > 0:
+            rows = zip(
+                self.dataset[TIME_COL].dt.strftime("%Y-%m-%d %H:%M:%S"),
+                self.dataset[WATER_LEVEL_COL].astype(float),
+            )
+            self.db.seed_telemetry_if_empty(self.cfg.station_id, rows)
+
         self._metrics_cache = None
 
     @property
@@ -99,6 +128,7 @@ class FloodIntelligenceService:
         )
 
     def health_status(self) -> Dict[str, Any]:
+        db_info = self.db.summary_counts()
         return {
             "status": "healthy" if self.is_ready else "degraded",
             "service": self.cfg.app_name,
@@ -108,9 +138,10 @@ class FloodIntelligenceService:
             "model_1h_loaded": self.model_1h is not None,
             "model_3h_loaded": self.model_3h is not None,
             "dataset_loaded": self.dataset is not None,
-            "dataset_records": int(len(self.dataset)) if self.dataset is not None else 0,
+            "dataset_records": db_info["telemetry_rows"],
             "feature_count": len(FEATURE_COLUMNS),
             "uptime_seconds": round(time.monotonic() - self.started_at, 1),
+            **db_info,
         }
 
     def _thresholds_dict(self) -> Dict[str, float]:
@@ -142,24 +173,47 @@ class FloodIntelligenceService:
             for feat, imp in ranked
         ]
 
-    def _record_audit(self, result: Dict[str, Any]) -> None:
-        self._audit_log.appendleft(
-            {
-                "id": str(uuid.uuid4())[:8],
-                "executed_at": datetime.now(timezone.utc).isoformat(),
-                "mode": result["mode"],
-                "scenario_id": result["scenario_id"],
-                "current_water_level": result["current_water_level"],
-                "predicted_water_level_1h": result["predicted_water_level_1h"],
-                "predicted_water_level_3h": result["predicted_water_level_3h"],
-                "water_level_trend": result["water_level_trend"],
-                "flood_risk_level": result["flood_risk_level"],
-                "inference_ms": result["inference_ms"],
+    def _persist_audit_and_alert(self, result: Dict[str, Any], pred_1h: float, pred_3h: float) -> None:
+        prediction_id = str(uuid.uuid4())[:8]
+        executed_at = datetime.now(timezone.utc).isoformat()
+        audit_entry = {
+            "id": prediction_id,
+            "station_id": self.cfg.station_id,
+            "mode": result["mode"],
+            "scenario_id": result.get("scenario_id"),
+            "reference_timestamp": result["reference_timestamp"],
+            "current_water_level": result["current_water_level"],
+            "predicted_water_level_1h": result["predicted_water_level_1h"],
+            "predicted_water_level_3h": result["predicted_water_level_3h"],
+            "expected_change_1h": result["expected_change_1h"],
+            "expected_change_3h": result["expected_change_3h"],
+            "water_level_trend": result["water_level_trend"],
+            "flood_risk_level": result["flood_risk_level"],
+            "inference_ms": result["inference_ms"],
+            "executed_at": executed_at,
+        }
+        alert_entry = None
+        if result["flood_risk_level"] in ("HIGH", "CRITICAL"):
+            alert_entry = {
+                "risk_level": result["flood_risk_level"],
+                "alert_status": result["alert_status"],
+                "peak_projected_level": round(
+                    max(result["current_water_level"], pred_1h, pred_3h), 3
+                ),
             }
-        )
+        self.db.insert_audit_and_alert(audit_entry, alert_entry)
 
     def get_audit_log(self) -> List[Dict[str, Any]]:
-        return list(self._audit_log)
+        return self.db.get_audit_logs(limit=50)
+
+    def list_alerts(self) -> List[Dict[str, Any]]:
+        return self.db.list_alerts(limit=30)
+
+    def acknowledge_alert(self, alert_id: int) -> Optional[Dict[str, Any]]:
+        return self.db.acknowledge_alert(alert_id)
+
+    def list_stations(self) -> List[Dict[str, Any]]:
+        return self.db.list_stations()
 
     def _run_inference(
         self,
@@ -210,7 +264,7 @@ class FloodIntelligenceService:
             "inference_ms": inference_ms,
         }
         if record_audit:
-            self._record_audit(result)
+            self._persist_audit_and_alert(result, pred_1h, pred_3h)
         return result
 
     def predict(self, req: FloodPredictRequest) -> Dict[str, Any]:
@@ -253,6 +307,73 @@ class FloodIntelligenceService:
             observed_history=history,
         )
 
+    def ingest_telemetry(self, req: TelemetryIngestRequest) -> Dict[str, Any]:
+        """Persist a new telemetry reading into SQL and forecast from the latest 25 DB rows."""
+        if not self.is_ready:
+            raise RuntimeError("AI models or dataset are not loaded.")
+
+        if req.station_id != self.cfg.station_id:
+            raise KeyError(f"Unknown station_id: {req.station_id}")
+
+        if req.recorded_at:
+            ts_str = req.recorded_at.strip()
+        else:
+            latest_ts = self.db.get_latest_recorded_at(req.station_id)
+            if latest_ts:
+                parsed = datetime.strptime(latest_ts, "%Y-%m-%d %H:%M:%S") + timedelta(hours=1)
+                ts_str = parsed.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                ts_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+        inserted = self.db.insert_telemetry_reading(
+            station_id=req.station_id,
+            recorded_at=ts_str,
+            water_level_m=req.water_level,
+            source="live_sensor",
+        )
+        forecast = self._forecast_from_db_window(mode="db_ingest", record_audit=True)
+        total_readings = self.db.count_telemetry(req.station_id)
+
+        return {
+            "ingested": inserted,
+            "duplicate": not inserted,
+            "station_id": req.station_id,
+            "recorded_at": ts_str,
+            "total_station_readings": total_readings,
+            "forecast": forecast,
+        }
+
+    def _forecast_from_db_window(self, mode: str, record_audit: bool) -> Dict[str, Any]:
+        rows = self.db.get_recent_telemetry(self.cfg.station_id, limit=25)
+        if len(rows) < 25:
+            raise RuntimeError("Insufficient telemetry rows in database for 25-hour feature window.")
+
+        levels = [float(r["water_level_m"]) for r in rows]
+        latest_ts_str = rows[-1]["recorded_at"]
+        ref_time = datetime.strptime(latest_ts_str, "%Y-%m-%d %H:%M:%S")
+        input_df = build_feature_vector(levels, ref_time)
+
+        tail = rows[-12:]
+        total = len(tail)
+        history = [
+            {
+                "label": "Current" if i == total - 1 else f"{i - (total - 1)}h",
+                "timestamp": r["recorded_at"],
+                "water_level": round(float(r["water_level_m"]), 3),
+            }
+            for i, r in enumerate(tail)
+        ]
+
+        return self._run_inference(
+            input_df=input_df,
+            current_level=levels[-1],
+            mode=mode,
+            scenario_id=None,
+            reference_timestamp=latest_ts_str,
+            observed_history=history,
+            record_audit=record_audit,
+        )
+
     def predict_scenario(self, scenario_id: str) -> Dict[str, Any]:
         """Run inference on an exact historical scenario and attach real observed history."""
         if self.scenarios is None or self.dataset is None:
@@ -267,7 +388,6 @@ class FloodIntelligenceService:
         current_level = float(row[WATER_LEVEL_COL])
         input_df = pd.DataFrame([row[FEATURE_COLUMNS]]).apply(pd.to_numeric, errors="coerce")
 
-        # Locate exact index in main dataset to retrieve real preceding 12h telemetry
         idx_matches = self.dataset.index[self.dataset[TIME_COL] == ts].tolist()
         if idx_matches:
             history = extract_history_window(self.dataset, idx_matches[0], hours=12)
@@ -290,26 +410,10 @@ class FloodIntelligenceService:
         )
 
     def get_latest_telemetry(self) -> Dict[str, Any]:
-        """Return the latest station observation and live model forecast without polluting audit logs."""
+        """Return the latest SQL-persisted station observation and live model forecast."""
         if not self.is_ready:
             raise RuntimeError("AI models or dataset are not loaded.")
-
-        end_idx = len(self.dataset) - 1
-        row = self.dataset.iloc[end_idx]
-        ts = row[TIME_COL]
-        current_level = float(row[WATER_LEVEL_COL])
-        input_df = pd.DataFrame([row[FEATURE_COLUMNS]]).apply(pd.to_numeric, errors="coerce")
-        history = extract_history_window(self.dataset, end_idx, hours=12)
-
-        return self._run_inference(
-            input_df=input_df,
-            current_level=current_level,
-            mode="latest_telemetry",
-            scenario_id=None,
-            reference_timestamp=ts.strftime("%Y-%m-%d %H:%M:%S"),
-            observed_history=history,
-            record_audit=False,
-        )
+        return self._forecast_from_db_window(mode="latest_telemetry", record_audit=False)
 
     def list_scenarios(self) -> List[Dict[str, Any]]:
         """List historical flood scenarios with metadata and actual observed outcomes."""

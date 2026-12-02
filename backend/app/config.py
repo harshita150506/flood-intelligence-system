@@ -1,11 +1,13 @@
 """Application configuration and hydrological constants."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Tuple
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+DEFAULT_SQLITE_PATH = BASE_DIR / "data" / "flood_intelligence.db"
 
 
 @dataclass(frozen=True)
@@ -22,14 +24,15 @@ class FloodThresholds:
 
 @dataclass(frozen=True)
 class Settings:
-    """Central configuration for paths, CORS, and station metadata."""
+    """Central configuration for paths, database, CORS, and station metadata."""
 
     app_name: str = "Godavari Flood Intelligence System"
-    app_version: str = "2.1.0"
+    app_version: str = "2.2.0"
     station_id: str = "polavaram"
     station_name: str = "Polavaram"
     basin_name: str = "Godavari Basin"
     base_dir: Path = BASE_DIR
+    database_url: str = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_SQLITE_PATH}")
     model_1h_path: Path = BASE_DIR / "models" / "polavaram_model_1h.pkl"
     model_3h_path: Path = BASE_DIR / "models" / "polavaram_model_3h.pkl"
     dataset_path: Path = BASE_DIR / "data" / "processed" / "polavaram_final_ml_dataset.csv"
